@@ -194,6 +194,17 @@ docker compose --env-file .env.docker --profile backend down
 
 `docker/publish.yml.example` 是可选的 GitHub Actions 模板。维护者将其复制到 `.github/workflows/publish.yml` 并提交后即可手动构建验证。在 `main` 上勾选 `publish` 才会发布到当前仓库的 GHCR，前端和后端的标签分别为 `latest-web` 与 `latest-api`，也支持用同一提交的 SHA 标识两个版本。
 
+#### GitHub Actions 自动发布（`main` 分支）
+
+仓库内置 `.github/workflows/ci.yml`：push / PR 跑检查（lint、格式、测试、构建、发布脚本单测），`main` 上构建并推送前端镜像，随后 SSH 到 NAS 更新现有 web 容器（方式与 `xyzw-scheduler` 一致）。部署脚本 `docker/deploy.sh` 只接管既有部署目录下指定 Compose 项目的 web 服务，不会新建重复实例。
+
+在生产仓库（fork）配置：
+
+- **Secrets**：`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`、`DEPLOY_KNOWN_HOSTS`（可选 `ACR_USERNAME`、`ACR_PASSWORD`）
+- **Variables**：`DEPLOY_ENABLED=true`；`DEPLOY_PATH`（默认 `/home/admin/xyzw_web_helper`）、`DEPLOY_PROJECT`（默认 `xyzw`）、`DEPLOY_SERVICE`（默认 `xyzw`）、`DEPLOY_PORT`（默认 `22`）按 NAS 现有部署填写；可选 `ACR_IMAGE`、`DOCKER_PLATFORMS`
+
+NAS 部署目录需可写（用于 `.deploy/`），并已有该 Compose 项目下名为 `xyzw` 的既有 web 容器；发布包自带 `docker/nginx.conf` 并以只读方式挂载，端口默认 3080（可在部署目录 `.env` 用 `WEB_PORT` 覆盖）。
+
 ### 部署代理服务 (Cloudflare Pages)
 
 本项目推荐使用 Cloudflare Pages 进行部署，内置了对 API 代理的支持。

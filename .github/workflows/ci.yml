@@ -1,0 +1,151 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# 新推送不取消正在进行的生产更新，避免中途停止容器。
+concurrency:
+  group: xyzw-web-helper-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.19.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm test
+      - run: pnpm build
+      - run: bash -n docker/deploy.sh && python3 -m unittest discover -s docker -p 'test_*.py'
+
+  images:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # 部署用的镜像引用：配置了阿里云 ACR 就用 ACR（国内 NAS 拉 GHCR 只有几十 KB/s），否则回退 GHCR。摘要在两个仓库里相同。
+      web: ${{ steps.refs.outputs.web_deploy }}@${{ steps.web.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 镜像名称
+        id: refs
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          # 可选：阿里云个人版 ACR 镜像仓库（vars.ACR_IMAGE 形如 crpi-xxx.cn-hangzhou.personal.cr.aliyuncs.com/命名空间/仓库名），
+          # 与 secrets.ACR_USERNAME / ACR_PASSWORD 三项都有才启用。
+          ACR_IMAGE: ${{ vars.ACR_IMAGE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          repository="${REPOSITORY,,}"
+          echo "web=ghcr.io/${repository}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$ACR_IMAGE" && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]]; then
+            [[ "$ACR_IMAGE" =~ ^[a-z0-9-]+\.[a-z0-9-]+\.(personal\.)?cr\.aliyuncs\.com/[a-z0-9._-]+/[a-z0-9._-]+$ ]] || { echo 'vars.ACR_IMAGE 格式应为 <域名>/<命名空间>/<仓库>'; exit 1; }
+            {
+              echo "acr=true"
+              echo "acr_registry=${ACR_IMAGE%%/*}"
+              echo "web_deploy=${ACR_IMAGE}"
+              echo "acr_web_tag=${ACR_IMAGE}:web-sha-${GITHUB_SHA}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "acr=false"
+              echo "web_deploy=ghcr.io/${repository}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: 登录 GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 登录阿里云 ACR
+        if: steps.refs.outputs.acr == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ steps.refs.outputs.acr_registry }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: 构建前端镜像
+        id: web
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.web
+          platforms: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.DOCKER_PLATFORMS || 'linux/amd64,linux/arm64') || 'linux/amd64' }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # 阿里云个人版 ACR 不认 buildx 默认附带的 provenance/SBOM 清单（denied: unknown manifest class），关掉
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.refs.outputs.web }}:sha-${{ github.sha }}
+            ${{ steps.refs.outputs.acr == 'true' && steps.refs.outputs.acr_web_tag || '' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+  deploy:
+    needs: images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: SSH 更新生产容器
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/home/admin/xyzw_web_helper' }}
+          DEPLOY_PROJECT: ${{ vars.DEPLOY_PROJECT || 'xyzw' }}
+          DEPLOY_SERVICE: ${{ vars.DEPLOY_SERVICE || 'xyzw' }}
+          RELEASE_WEB_IMAGE: ${{ needs.images.outputs.web }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo '请配置 DEPLOY_HOST（域名或 IPv4）'; exit 1; }
+          [[ "$DEPLOY_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { echo '请配置 DEPLOY_USER'; exit 1; }
+          [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "$DEPLOY_PATH" =~ ^/[a-zA-Z0-9_./-]+$ && "$DEPLOY_PATH" != '/' ]] || exit 1
+          [[ "$DEPLOY_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+          [[ "$DEPLOY_SERVICE" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+          [[ -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_KNOWN_HOSTS" ]] || { echo '请配置 SSH 私钥和已核验的 known_hosts'; exit 1; }
+          ssh_dir="$(mktemp -d)"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/key" "$ssh_dir/known_hosts"
+          ssh_options=(-i "$ssh_dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=20)
+          release_id="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          release_dir="${DEPLOY_PATH}/.deploy/releases/${release_id}"
+          archive="$ssh_dir/release.tar.gz"
+          tar -czf "$archive" docker-compose.release.yml docker/nginx.conf docker/deploy.sh
+          target="${DEPLOY_USER}@${DEPLOY_HOST}"
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" "umask 077; mkdir -p '$release_dir'"
+          scp "${ssh_options[@]}" -P "$DEPLOY_PORT" "$archive" "$target:$release_dir/release.tar.gz"
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" \
+            "tar -xzf '$release_dir/release.tar.gz' -C '$release_dir' && rm '$release_dir/release.tar.gz' && bash '$release_dir/docker/deploy.sh' '$DEPLOY_PATH' '$GITHUB_SHA' '$RELEASE_WEB_IMAGE' '$DEPLOY_PROJECT' '$DEPLOY_SERVICE'"

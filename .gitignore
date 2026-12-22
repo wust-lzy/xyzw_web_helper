@@ -71,7 +71,6 @@ jspm_packages/
 tmp/
 temp/
 
-.github
 *.bat
 *.exe
 node_modules/
@@ -102,3 +101,6 @@ server/config.json
 !desktop/README.md
 .env.docker
 public/accounts_backup.json
+
+# Python cache
+__pycache__/

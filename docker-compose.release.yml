@@ -1,0 +1,23 @@
+# 自动发布专用覆盖文件，由 docker/deploy.sh 提供镜像摘要和发布包内的 nginx 配置。
+# 服务名、容器名、端口与网络对齐 NAS 上既有的 xyzw web 部署。
+services:
+  xyzw:
+    image: "${RELEASE_WEB_IMAGE:?Set RELEASE_WEB_IMAGE}"
+    container_name: xyzw
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3080}:80"
+    volumes:
+      - "${RELEASE_NGINX_CONFIG:?Set RELEASE_NGINX_CONFIG}:/etc/nginx/conf.d/default.conf:ro"
+    networks:
+      - home
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+networks:
+  home:
+    external: true
